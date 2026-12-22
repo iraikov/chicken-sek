@@ -1,0 +1,19 @@
+# chicken-install build outputs
+*.so
+*.o
+*.link
+*.import.scm
+*.types
+*.inline
+*.build.sh
+*.install.sh
+*.build.bat
+*.install.bat
+
+# Compiled benchmark
+tests/bench
+
+# Editor backups
+*~
+\#*\#
+.#*

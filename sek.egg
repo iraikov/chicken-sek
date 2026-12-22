@@ -1,0 +1,21 @@
+;;;; -*- Scheme -*-
+
+((synopsis "Catenable, splittable, transient sequences (Chargueraud and Pottier, ICFP 2026).")
+ (license "GPL-3")
+ (category data)
+ (version "0.1")
+ (dependencies matchable yasos srfi-1 srfi-69)
+ (test-dependencies test srfi-1 srfi-18)
+ (author "Ivan Raikov")
+ (components
+  (extension sek-support
+             (csc-options "-O3" "-d0"))
+  (extension sek
+             (csc-options "-O3" "-d0")
+             (component-dependencies sek-support)
+             (source-dependencies
+              "src/config.scm" "src/chunk.scm" "src/ptree.scm"
+              "src/persistent.scm" "src/ephemeral.scm" "src/segment.scm"
+              "src/iterator.scm" "src/generic.scm" "src/collection.scm"
+              "src/check.scm")))
+ )
