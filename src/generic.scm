@@ -78,7 +78,7 @@
 (define (short-vector s)
   (and (psek? s)
        (let ((r (psek-rep s)))
-         (and (vector? r) r))))
+         (and (rep-short? r) r))))
 
 ;; Fold over slots [o, e) of v, in direction d, running `check` before
 ;; each, binding x to the element and acc to the value of body for the

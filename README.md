@@ -46,7 +46,7 @@ also need `test` and `srfi-18`.
 | --- | --- | --- |
 | `sek.scm` | `main.rkt` | the module: its interface, and the includes below |
 | `sek-support.scm` | -- | the atomic slot claim of a persistent push, compiled without interrupts |
-| `src/record.scm` | `unchecked.rkt` | records whose accessors the compiler inlines |
+| `src/record.scm` | `unchecked.rkt` | the internal records, as tagged vectors whose accessors the compiler inlines |
 | `src/config.scm` | 4.1, `config.rkt` | chunk capacities, short-sequence threshold, conditions |
 | `src/chunk.scm` | 3.3, `chunk.rkt` | transient chunks: circular support + view + ownership id |
 | `src/ptree.scm` | 3.1--3.2, `ptree.rkt` | the Sek tree: push, pop, get, set, split, concat, merge |
@@ -177,7 +177,10 @@ sequence updated during its own traversal).  All of these also carry the kind
 overwrite-empty-slots?: b check-iterator-validity?: b)` changes the settings
 of Section 4.1, and must be called before any sequence is built;
 `sek-validate-psek`, `sek-validate-esek` and `sek-iter-check` run the
-Appendix A validator.
+Appendix A validator; `(sek-check-block-copy)` checks that the C routine
+that copies chunks keeps its values across a garbage collection, and
+returns `#t`.  It does not call the collector: it allocates until a
+collection has moved the objects it copied.
 
 ## Costs
 
@@ -215,28 +218,91 @@ representation, and threads sharing persistent sequences.
 csc -O3 tests/bench.scm -o sek-bench && ./sek-bench [n]
 ```
 
-At a million elements, CHICKEN 6.1, nanoseconds per operation:
+At a million elements, CHICKEN 6.1 on an AMD Ryzen 7 7730U, default heap
+settings, nanoseconds per operation, the lower of two runs of the script.
+The random indices are spread over the whole sequence:
 
 | | esek | psek | list | vector |
 | --- | ---: | ---: | ---: | ---: |
-| push and pop at the back | 40 | 110 | -- | -- |
-| push and pop at the front | 43 | 105 | 13 | -- |
-| queue: push back, pop front | 42 | -- | -- | -- |
-| traversal by fold, per element | 19 | 14 | 3 | 5 |
-| `ref` at a random index | 123 | 130 | -- | 10 |
-| `set` at a random index | 218 | 5500 | -- | -- |
-| construction, per element | 43 | 33 | -- | -- |
-| `sek-map`, per element | -- | 32 | -- | -- |
-| append two halves | -- | 4150 | -- | -- |
-| split at a random index | -- | 1100 | -- | -- |
-| one change, then a snapshot | 600 | -- | -- | -- |
+| push and pop at the back | 146 | 190 | -- | -- |
+| push and pop at the front | 121 | 172 | 21 | -- |
+| queue: push back, pop front | 125 | -- | -- | -- |
+| traversal by fold, per element | 34 | 23 | 4 | 8 |
+| `ref` at a random index | 398 | 368 | -- | 25 |
+| `set` at a random index | 633 | 4300 | -- | -- |
+| construction, per element | 141 | 39 | -- | -- |
+| `sek-map`, per element | -- | 68 | -- | -- |
+| append two halves | -- | 3800 | -- | -- |
+| split at a random index | -- | 1500 | -- | -- |
+| one change, then a snapshot | 680 | -- | -- | -- |
 
-A persistent `set` copies one chunk per level, and each copy is kept
-by the new version; most of its cost is CHICKEN's copying garbage
-collector moving those chunks, and it falls to about 2 microseconds
-with a larger initial heap (`-:hi1G`).  Copying a vector in CHICKEN
-also costs a write barrier per slot, where Racket copies a block of
-memory.
+A random `ref` or `set` mostly waits on memory: each level of the tree
+is a cache miss, which is why a random read of a plain vector of this
+size costs 25 ns against 8 ns per element in order.
+
+### Heap size
+
+A persistent `set` copies one chunk per level, and the new version keeps
+each copy, so its cost depends on the garbage collector.  CHICKEN's major
+collection copies every live object, and by default CHICKEN grows the
+heap only when less than 4 MB would be free after a collection.  A
+program that holds a lot of data therefore collects often, and each
+collection copies all of it.  The fix is to give the heap more free
+space with the runtime option `-:hfSIZE` (the free space to keep after a
+major collection) or `-:hiSIZE` (the initial heap size), placed before
+the program's own arguments:
+
+```
+./program -:hf64M args...
+```
+
+For 200,000 persistent sets on a million-element sequence:
+
+| | default | `-:hf16M` | `-:hf64M` | `-:hi1G` |
+| --- | ---: | ---: | ---: | ---: |
+| a program holding only the sequence | 4800 to 10700 | 3500 to 4400 | 3500 to 3800 | 2900 |
+| this script, holding 45 MB of other data | 4300 to 4800 | 5200 | 3300 to 3900 | 3500 |
+
+These figures vary by up to a factor of two from run to run, with the
+state of the heap when the loop starts; a range gives the lowest and the
+highest of two runs.
+
+The same option speeds up an ephemeral sequence that grows large: 10^6
+pushes and pops take 120 ns each with `-:hf16M`, against 150 ns by default.
+The operations that do not keep what they allocate, such as `ref`, split
+and append, are not affected.
+
+### Compared with the OCaml and Racket libraries
+
+The same scenarios, written for each library with the same random indices
+and run on the same machine, one after another, twice.  The OCaml library is
+built in its release configuration with OCaml 4.14.1 (no flambda).
+racket-sek runs on Racket 8.10 CS, which lacks `unsafe-vector*-set/copy`;
+the one use of it was replaced by `make-vector` and `vector-copy!`.  CHICKEN
+runs with the default heap, and with `-:hf16M` in the last column.  Each
+figure is the lower of the two runs, or the range where they differed by
+more than 15 percent; nanoseconds per operation:
+
+| | OCaml | Racket | CHICKEN | CHICKEN, `-:hf16M` |
+| --- | ---: | ---: | ---: | ---: |
+| psek `ref` at a random index | 197 to 241 | 165 to 193 | 286 | 281 |
+| psek `set` at a random index | 2059 | 1605 to 2105 | 3455 to 4145 | 2430 |
+| psek append two halves | 899 | 1200 | 2800 | 3050 |
+| psek split at a random index | 488 to 601 | 230 | 1050 to 1315 | 1215 |
+| psek push and pop | 38 | 25 | 148 | 150 |
+| esek `set` at a random index | 261 to 324 | 136 to 177 | 558 | 563 |
+| esek push and pop | 16 | 12 | 121 | 96 |
+| edit, 1000 sets, snapshot, per set | 1091 to 1329 | 805 | 1385 | 1400 |
+
+All three allocate about the same for a persistent `set`: 248 words in
+Racket and 333 in OCaml, by their own counters, and by the sizes of its
+objects about as much in this library.  With room in the heap, CHICKEN's
+`set` is in the same range as the others.  The gap is widest on the
+operations that do little work and allocate little, push and pop above
+all, where the cost is the procedure calls of compiled CHICKEN code and
+its checked vector access.  Compiled with unchecked slot access instead,
+this library took 214 ns for a random `ref`, 730 for a split, and 88 and
+62 for a persistent and an ephemeral push and pop.
 
 ## Deviations from racket-sek
 
@@ -260,10 +326,13 @@ memory.
   one.
 * Racket's checked and jitter builds, the conformance harness against the OCaml
   library, and the race fuzzer are not ported.
+* The internal procedures return one value where racket-sek returns several,
+  since CHICKEN returns multiple values through the runtime at the cost of a
+  closure and a call; the public interface is the same.
 * The persistent representation is a record wrapping `#f`, a vector or a level,
   dispatched with `cond`, rather than a `define-datatype`: the datatype egg's
   `cases` builds an argument list on every dispatch, which cost more than the
-  operations it dispatched.  The records use `define-fast-record`
+  operations it dispatched.  The internal records are tagged vectors
   (`src/record.scm`) instead of `define-record-type`, whose accessors CHICKEN
   does not inline.
 

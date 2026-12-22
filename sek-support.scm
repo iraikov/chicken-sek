@@ -19,9 +19,11 @@
 ;;
 ;; The claims read and write the support's fields by position, so that
 ;; the record itself can live in the main compilation unit, where its
-;; accessors are inlined.  The layout is fixed by `define-record support`
-;; in src/chunk.scm:
+;; accessors are inlined.  A support is a tagged vector (see
+;; src/record.scm), laid out by `define-fast-record sek:support` in
+;; src/chunk.scm:
 ;;
+;;   slot 0  the record's tag
 ;;   slot 1  data   the vector of slots
 ;;   slot 2  head   index of the first occupied slot
 ;;   slot 3  size   number of occupied slots
@@ -48,30 +50,30 @@
   ;; succeeds when the view ends where the occupied region ends and the
   ;; support is not full; it returns the index of the claimed slot, or #f.
   (define (support-claim-back! s view-head view-size)
-    (let ((k (##sys#slot s 4))
-          (n (##sys#slot s 3)))
+    (let ((k (vector-ref s 4))
+          (n (vector-ref s 3)))
       (and (fx< n k)
            (let ((view-end (let ((i (fx+ view-head view-size)))
                              (if (fx< i k) i (fx- i k))))
-                 (support-end (let ((i (fx+ (##sys#slot s 2) n)))
+                 (support-end (let ((i (fx+ (vector-ref s 2) n)))
                                 (if (fx< i k) i (fx- i k)))))
              (and (fx= view-end support-end)
                   (begin
-                    (##sys#setislot s 3 (fx+ n 1))
+                    (vector-set! s 3 (fx+ n 1))
                     support-end))))))
 
   ;; Claim the slot just before the start of the occupied region for a
   ;; view that starts at view-head.  The claim succeeds when the view
   ;; starts where the occupied region starts and the support is not full.
   (define (support-claim-front! s view-head)
-    (let ((k (##sys#slot s 4))
-          (n (##sys#slot s 3))
-          (h (##sys#slot s 2)))
+    (let ((k (vector-ref s 4))
+          (n (vector-ref s 3))
+          (h (vector-ref s 2)))
       (and (fx< n k)
            (fx= view-head h)
            (let ((i (if (fx= h 0) (fx- k 1) (fx- h 1))))
-             (##sys#setislot s 2 i)
-             (##sys#setislot s 3 (fx+ n 1))
+             (vector-set! s 2 i)
+             (vector-set! s 3 (fx+ n 1))
              i))))
 
   )

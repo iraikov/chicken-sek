@@ -357,7 +357,7 @@
 
 ;; kind is 'p or 'e; birth is the version the iterator was born at, for an
 ;; ephemeral sequence.
-(define-fast-record sek:iterator
+(define-record-type sek-iterator-type
   (make-siter seq kind birth cursor)
   sek-iter?
   (seq siter-seq)
@@ -376,7 +376,7 @@
       (let ((r (psek-rep s)))
         (cond
          ((not r) (blank-cur 0 0 #f #f #f #f #f #f))
-         ((vector? r) (blank-cur 0 (vector-length r) #f #f #f #f #f r))
+         ((rep-short? r) (blank-cur 0 (vector-length r) #f #f #f #f #f r))
          (else (cur-of-tree r 0))))
       (blank-cur 0 (%esek-length s) (esek-front s) (esek-ifront s) (esek-middle s)
                  (esek-iback s) (esek-back s) #f)))

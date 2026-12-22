@@ -79,3 +79,9 @@
          (p (vector->psek raw)))
     (vector-set! raw 1 'changed)
     (test '(1 2 3) (psek->list p))))
+
+;; Chunks are copied in C, by a plain memmove into a vector still in the
+;; nursery and through the write barrier into one that is not; both paths
+;; must keep their values when a minor collection moves the objects.
+(test-group "the block copy keeps values across collections"
+  (test-assert (sek-check-block-copy)))

@@ -85,7 +85,8 @@
 
    ;; ---- testing hooks: the tunable settings (section 4.1) and the
    ;; runtime validation of Appendix A.  Not part of the stable interface.
-   sek-configure! sek-validate-psek sek-validate-esek sek-iter-check)
+   sek-configure! sek-validate-psek sek-validate-esek sek-iter-check
+   sek-check-block-copy)
 
   (import scheme
           (scheme base)
@@ -93,6 +94,7 @@
           (chicken fixnum)
           (chicken bitwise)
           (chicken condition)
+          (only (chicken foreign) foreign-declare foreign-lambda*)
           (only (chicken sort) sort!)
           (only srfi-1 fold take reverse!)
           (only srfi-69 equal?-hash)
@@ -104,6 +106,14 @@
           sek-support)
 
   (import-for-syntax scheme (chicken base))
+
+  ;; Every global variable of this module is defined when the module is
+  ;; loaded, before any of its procedures can run, so a read of one need
+  ;; not check that it is bound.  Without this, each read of a setting such
+  ;; as the leaf capacity, or of a shared value such as the empty chunk,
+  ;; is a call into the runtime.  It does not affect code outside the
+  ;; module.
+  (declare (no-bound-checks))
 
   (include "src/record.scm")
   (include "src/config.scm")

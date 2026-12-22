@@ -18,13 +18,15 @@
     (if (pair? args) (string->number (car args)) 1000000)))
 
 ;; A fixed sequence of pseudo-random indices, so that every contender
-;; reads the same ones.
+;; reads the same ones.  The generator is a 48-bit linear congruential
+;; one whose top 31 bits are used, so the indices spread over the whole
+;; sequence for any length below 2^31.
 (define (make-indices count bound)
   (let ((v (make-vector count))
         (s 12345))
     (do ((i 0 (+ i 1))) ((= i count) v)
-      (set! s (modulo (+ (* s 1103515245) 12345) 2147483648))
-      (vector-set! v i (modulo (quotient s 65536) bound)))))
+      (set! s (modulo (+ (* s 25214903917) 11) 281474976710656))
+      (vector-set! v i (modulo (quotient s 131072) bound)))))
 
 (define indices (make-indices 100000 n))
 

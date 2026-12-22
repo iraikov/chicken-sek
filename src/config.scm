@@ -62,7 +62,24 @@
     (let* ((w (if (= d 0) 1 (* leaf-cap (expt node-cap (- d 1)))))
            (ok? (fixnum? (* (capacity-at d) w))))
       (vector-set! miw-cache d (and ok? w))
-      (vector-set! miw-shift-cache d (and ok? (exact-log2 w))))))
+      (vector-set! miw-shift-cache d (and ok? (exact-log2 w)))
+      (vector-set! miw-fixnum-cache d (if ok? w 0))
+      (vector-set! miw-fixnum-shift-cache d (or (and ok? (exact-log2 w)) -1)))))
+
+;; The same tables with a fixnum in every entry, for the search in
+;; src/chunk.scm, whose tests must not be conditionals themselves: the
+;; weight, or 0 where there is none, and the shift, or -1 where the weight
+;; is not a power of two.  A chunk is packed when its weight is its
+;; length times the entry; with an entry of 0 only an empty chunk would
+;; pass, and no search looks into an empty chunk.
+(define miw-fixnum-cache (make-vector miw-depth 0))
+(define miw-fixnum-shift-cache (make-vector miw-depth -1))
+
+(define-inline (packed-weight-or-0 d)
+  (if (fx< d miw-depth) (vector-ref miw-fixnum-cache d) 0))
+
+(define-inline (packed-shift-or-neg d)
+  (if (fx< d miw-depth) (vector-ref miw-fixnum-shift-cache d) -1))
 
 (define-inline (packed-item-weight d)
   (and (fx< d miw-depth) (vector-ref miw-cache d)))
@@ -160,8 +177,14 @@
   (unless (or (eq? side 'front) (eq? side 'back))
     (sek-type-error who "'front or 'back" side)))
 
+;; Lengths are at most max-length, so the test needs no addition that
+;; could overflow a fixnum.
+(define-inline (append-length-ok? n1 n2) (fx<= n1 (fx- max-length n2)))
+
+(define (append-length-error who n1 n2)
+  (sek-bounds-error who "resulting sequence would be too long" n1 n2 max-length))
+
 (define (check-append-length who n1 n2)
-  (unless (<= (+ n1 n2) max-length)
-    (sek-bounds-error who "resulting sequence would be too long" n1 n2 max-length)))
+  (unless (append-length-ok? n1 n2) (append-length-error who n1 n2)))
 
 (define (natural? n) (and (exact-integer? n) (>= n 0)))

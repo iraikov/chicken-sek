@@ -1,51 +1,51 @@
 ;;
-;; Records whose accessors can be inlined by the compiler.
+;; Records for the library's internal structures, as tagged vectors.
 ;;
-;; CHICKEN's `define-record-type` defines each accessor as a closure
-;; over the record type, which the compiler does not inline, so every
-;; field read is a procedure call, and the library reads fields on
-;; every push, pop and access.  `define-fast-record` defines the same
-;; procedures as plain lambdas over a quoted tag, which the compiler
-;; inlines within this compilation unit.
+;; The chunks, supports, tree levels and the other internal structures are
+;; read on every push, pop and access.  CHICKEN's `define-record-type`
+;; defines each accessor as a closure over the record type, which the
+;; compiler does not inline, so a field read through it is a procedure
+;; call.  `define-fast-record` defines instead a vector whose slot 0 holds
+;; a private tag, and accessors that are plain `vector-ref` and
+;; `vector-set!`, which the compiler inlines within this compilation unit.
+;; The public types (persistent and ephemeral sequences, iterators) use
+;; `define-record-type`, so that they are disjoint from every other type
+;; and print as themselves.
 ;;
-;; As in racket-sek's `struct/unchecked`, the accessors and modifiers do
-;; not check that their argument is a record of the type: every entry
-;; point of the library checks its arguments before an accessor sees them,
-;; and a field only ever holds a value of its declared kind.  The
-;; predicate and the constructor are exact.
+;; The tag is a fresh pair made when the library is loaded, and the
+;; vectors never reach user code, so the predicate cannot mistake a user's
+;; vector, or an element stored in a sequence, for one of these records.
 ;;
 ;;   (define-fast-record tag (constructor field ...) predicate
 ;;     (field accessor [modifier]) ...)
 ;;
-;; The constructor must take every field, in the order the fields are
-;; listed.  tag is the symbol the record carries, which is also the name
-;; `set-record-printer!` knows it by.
+;; The constructor takes every field, in the order the fields are listed;
+;; tag names the record type in its tag.
 ;;
 
 (define-syntax define-fast-record
-  (er-macro-transformer
-   (lambda (form rename compare)
-     (let* ((tag (cadr form))
-            (ctor (caddr form))
-            (pred (cadddr form))
-            (fields (cddddr form))
-            (%begin (rename 'begin))
-            (%define (rename 'define))
-            (%quote (rename 'quote)))
-       (unless (equal? (cdr ctor) (map car fields))
-         (error (quote define-fast-record) "constructor must take every field, in order" ctor))
-       `(,%begin
-         (,%define (,(car ctor) ,@(cdr ctor))
-                   (##sys#make-structure (,%quote ,tag) ,@(cdr ctor)))
-         (,%define (,pred obj) (##sys#structure? obj (,%quote ,tag)))
-         ,@(let loop ((fs fields) (i 1) (acc '()))
-             (if (null? fs)
-                 (reverse acc)
-                 (let* ((f (car fs))
-                        (get (cadr f))
-                        (set (and (pair? (cddr f)) (caddr f)))
-                        (acc (cons `(,%define (,get obj) (##sys#slot obj ,i)) acc))
-                        (acc (if set
-                                 (cons `(,%define (,set obj val) (##sys#setslot obj ,i val)) acc)
-                                 acc)))
-                   (loop (cdr fs) (+ i 1) acc)))))))))
+  (syntax-rules ()
+    ((_ tag (constructor arg ...) predicate (field accessor . modifier) ...)
+     (begin
+       (define tag-object (list 'tag))
+       (define (constructor field ...) (vector tag-object field ...))
+       (define (predicate obj)
+         (and (vector? obj)
+              (fx> (vector-length obj) 0)
+              (eq? (vector-ref obj 0) tag-object)))
+       (fast-record-fields 1 (field accessor . modifier) ...)))))
+
+;; The accessor and the optional modifier of each field, the first field
+;; being in slot i.
+(define-syntax fast-record-fields
+  (syntax-rules ()
+    ((_ i) (begin))
+    ((_ i (field accessor) more ...)
+     (begin
+       (define (accessor obj) (vector-ref obj i))
+       (fast-record-fields (+ i 1) more ...)))
+    ((_ i (field accessor modifier) more ...)
+     (begin
+       (define (accessor obj) (vector-ref obj i))
+       (define (modifier obj value) (vector-set! obj i value))
+       (fast-record-fields (+ i 1) more ...)))))

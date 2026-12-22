@@ -65,7 +65,7 @@
   (let ((r (psek-rep s)))
     (cond
      ((not r) (void))
-     ((vector? r)
+     ((rep-short? r)
       (want (<= 1 (vector-length r) (max 1 (short-threshold)))
             "compact sequence exceeds the threshold" (vector-length r) (short-threshold)))
      (else
@@ -96,3 +96,80 @@
     (when (esek-folded e)
       (check-middle (esek-folded e) 0 no-owner)))
   e)
+
+;; Whether x is in the nursery, where CHICKEN allocates new objects.
+(define (in-nursery? x)
+  ((foreign-lambda* bool ((scheme-object x)) "C_return(C_in_stackp(x));") x))
+
+;; Allocate short-lived vectors until x has left the nursery, which it
+;; does at the first minor collection while it is live.  The bound on the
+;; allocation is generous, since a program can make the nursery as large
+;; as it likes.
+(define (until-moved x)
+  (let ((junk (make-vector 8 #f)))
+    (let loop ((i 0))
+      (cond
+       ((not (in-nursery? x)) #t)
+       ((fx= i 100000000) (sek-check-failure "no collection moved a fresh object"))
+       (else
+        (vector-set! junk (fxand i 7) (make-vector 8 i))
+        (loop (fx+ i 1)))))))
+
+;; The block copy of src/chunk.scm takes two paths: a plain memmove into a
+;; destination that is still in the nursery, and a store of each slot
+;; through the write barrier into one that is not.  A store that skipped
+;; the barrier would leave the destination pointing at the old addresses
+;; of nursery objects once a minor collection had moved them.  This check
+;; copies freshly made objects into a vector that has left the nursery
+;; and into one that has not, in both directions of overlap, allocates
+;; until a collection has moved the copied objects, and compares.  It
+;; returns #t, or raises a sek condition naming the copy that lost its
+;; values.
+(define (sek-check-block-copy)
+  (let* ((n 64)
+         (expect (lambda (i) (list i (fx* i i))))
+         ;; n fresh objects, all still in the nursery; a collection in
+         ;; the middle of making them would leave some outside, so try
+         ;; again
+         (fresh (lambda ()
+                  (let retry ((k 0))
+                    (let ((v (make-vector n #f)))
+                      (do ((i 0 (fx+ i 1))) ((fx= i n))
+                        (vector-set! v i (expect i)))
+                      (cond
+                       ((and (in-nursery? v) (in-nursery? (vector-ref v 0))) v)
+                       ((fx< k 10) (retry (fx+ k 1)))
+                       (else (sek-check-failure "could not make objects in the nursery")))))))
+         (holds? (lambda (v f)
+                   (let loop ((i 0))
+                     (or (fx= i n)
+                         (and (equal? (vector-ref v i) (expect (f i)))
+                              (loop (fx+ i 1)))))))
+         (old (make-vector n #f)))
+    ;; old is live across the next collection, which moves it out of the
+    ;; nursery for good
+    (until-moved old)
+    (let ((src (fresh)))
+      (blit! old 0 src 0 n)
+      (until-moved (vector-ref src 0))
+      (want (holds? old values) "block copy into the heap lost values"))
+    (let ((src (fresh)))
+      (blit! old 0 src 0 n)
+      (blit! old 1 old 0 (fx- n 1))
+      (until-moved (vector-ref src 0))
+      (want (holds? old (lambda (i) (fxmax 0 (fx- i 1))))
+            "overlapping block copy upward in the heap lost values"))
+    (let ((src (fresh)))
+      (blit! old 0 src 0 n)
+      (blit! old 0 old 1 (fx- n 1))
+      (until-moved (vector-ref src 0))
+      (want (holds? old (lambda (i) (fxmin (fx- n 1) (fx+ i 1))))
+            "overlapping block copy downward in the heap lost values"))
+    (let ((young (fresh))
+          (src (fresh)))
+      (blit! young 0 src 0 n)
+      (blit! young 1 young 0 (fx- n 1))
+      (until-moved young)
+      (want (holds? young (lambda (i) (fxmax 0 (fx- i 1))))
+            "block copy into the nursery lost values"))
+    #t))

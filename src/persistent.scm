@@ -17,7 +17,7 @@
 ;; list on each dispatch, which cost more than the operations themselves.
 ;;
 
-(define-fast-record sek:psek (make-psek-record rep) psek? (rep psek-rep))
+(define-record-type psek-type (make-psek-record rep) psek? (rep psek-rep))
 
 (define empty-psek (make-psek-record #f))
 
@@ -28,11 +28,15 @@
 (define-inline (check-psek who v)
   (unless (psek? v) (sek-type-error who "psek" v)))
 
-(define (rep-length r)
+;; A tree level is itself a vector (see src/record.scm), so the short form
+;; is told apart from a tree by the level's tag rather than by `vector?`.
+(define-inline (rep-short? r) (and r (not (lvl? r))))
+
+(define-inline (rep-length r)
   (cond
    ((not r) 0)
-   ((vector? r) (vector-length r))
-   (else (lvl-weight r))))
+   ((lvl? r) (lvl-weight r))
+   (else (vector-length r))))
 
 (define (psek-length s)
   (check-psek 'psek-length s)
@@ -66,12 +70,12 @@
     (make-level (chunk-of-vector v k unit-measure no-owner) #f (make-chunk k no-owner))))
 
 (define (rep->tree r)
-  (if (vector? r) (vector->tree r) r))
+  (if (rep-short? r) (vector->tree r) r))
 
 (define (rep->list r)
   (cond
    ((not r) '())
-   ((vector? r) (vector->list r))
+   ((rep-short? r) (vector->list r))
    (else
     (let ((acc '()))
       (pt-for-each r 0 (lambda (x) (set! acc (cons x acc))))
@@ -164,7 +168,7 @@
      ((not front)
       (cond
        ((= n 0) empty-psek)
-       ((<= n (short-threshold)) (psek-short (vector-copy buf 0 n)))
+       ((<= n (short-threshold)) (psek-short (vector-slice buf 0 n)))
        (else (psek-tree (make-level (partial) #f (make-chunk k no-owner))))))
      (else
       (receive (mid back)
@@ -188,11 +192,9 @@
     (wrap-rep
      (cond
       ((not r) (if (>= T 1) (vector x) (pt-push-front #f x 1 0 no-owner)))
-      ((vector? r)
-       (if (< (vector-length r) T)
-           (let ((v (make-vector (+ (vector-length r) 1) x)))
-             (vector-copy! v 1 r)
-             v)
+      ((rep-short? r)
+       (if (fx< (vector-length r) T)
+           (vector-cons x r)
            (pt-push-front (vector->tree r) x 1 0 no-owner)))
       (else (pt-push-front r x 1 0 no-owner))))))
 
@@ -203,11 +205,9 @@
     (wrap-rep
      (cond
       ((not r) (if (>= T 1) (vector x) (pt-push-back #f x 1 0 no-owner)))
-      ((vector? r)
-       (if (< (vector-length r) T)
-           (let ((v (make-vector (+ (vector-length r) 1) x)))
-             (vector-copy! v 0 r)
-             v)
+      ((rep-short? r)
+       (if (fx< (vector-length r) T)
+           (vector-snoc r x)
            (pt-push-back (vector->tree r) x 1 0 no-owner)))
       (else (pt-push-back r x 1 0 no-owner))))))
 
@@ -220,32 +220,33 @@
   (let ((r (psek-rep s)))
     (cond
      ((not r) (sek-argument-error 'psek-pop-front "sequence is empty"))
-     ((vector? r)
-      (values (vector-ref r 0)
-              (wrap-rep (if (= (vector-length r) 1) #f (vector-copy r 1)))))
+     ((rep-short? r)
+      (let ((n (vector-length r)))
+        (values (vector-ref r 0)
+                (wrap-rep (if (fx= n 1) #f (vector-slice r 1 n))))))
      (else
-      (receive (x t) (pt-pop-front r 0 no-owner)
-        (values x (psek-of-tree t)))))))
+      (let ((x (pt-first-item r)))
+        (values x (psek-of-tree (pt-drop-front r 0 no-owner))))))))
 
 (define (psek-pop-back s)
   (check-psek 'psek-pop-back s)
   (let ((r (psek-rep s)))
     (cond
      ((not r) (sek-argument-error 'psek-pop-back "sequence is empty"))
-     ((vector? r)
+     ((rep-short? r)
       (let ((n (vector-length r)))
-        (values (vector-ref r (- n 1))
-                (wrap-rep (if (= n 1) #f (vector-copy r 0 (- n 1)))))))
+        (values (vector-ref r (fx- n 1))
+                (wrap-rep (if (fx= n 1) #f (vector-slice r 0 (fx- n 1)))))))
      (else
-      (receive (x t) (pt-pop-back r 0 no-owner)
-        (values x (psek-of-tree t)))))))
+      (let ((x (pt-last-item r)))
+        (values x (psek-of-tree (pt-drop-back r 0 no-owner))))))))
 
 (define (psek-first s)
   (check-psek 'psek-first s)
   (let ((r (psek-rep s)))
     (cond
      ((not r) (sek-argument-error 'psek-first "sequence is empty"))
-     ((vector? r) (vector-ref r 0))
+     ((rep-short? r) (vector-ref r 0))
      (else (pt-ref r 0 0)))))
 
 (define (psek-last s)
@@ -253,7 +254,7 @@
   (let ((r (psek-rep s)))
     (cond
      ((not r) (sek-argument-error 'psek-last "sequence is empty"))
-     ((vector? r) (vector-ref r (- (vector-length r) 1)))
+     ((rep-short? r) (vector-ref r (- (vector-length r) 1)))
      (else (pt-ref r (fx- (lvl-weight r) 1) 0)))))
 
 ;; ------------------------------------------------------------------ get/set
@@ -261,71 +262,104 @@
 ;; An index must be a fixnum: a length is a fixnum, so a bignum index is
 ;; out of range by definition, and the code below indexes with fixnum
 ;; operations.
-(define (check-index who n i)
-  (unless (and (fixnum? i) (fx>= i 0) (fx< i n))
-    (if (exact-integer? i)
-        (sek-bounds-error who "index out of range" i n)
-        (sek-type-error who "exact integer" i))))
+;; The test is inline; only the error is reported out of line.
+(define (index-error who n i)
+  (if (exact-integer? i)
+      (sek-bounds-error who "index out of range" i n)
+      (sek-type-error who "exact integer" i)))
 
-(define (check-split-index who n i)
+(define-inline (check-index who n i)
+  (unless (and (fixnum? i) (fx>= i 0) (fx< i n))
+    (index-error who n i)))
+
+(define-inline (check-split-index who n i)
   (unless (and (fixnum? i) (fx>= i 0) (fx<= i n))
-    (if (exact-integer? i)
-        (sek-bounds-error who "index out of range" i n)
-        (sek-type-error who "exact integer" i))))
+    (index-error who n i)))
+
+;; The same checks around a body, for the operations that are called
+;; most often.  `unless` followed by more code makes CHICKEN compile the
+;; rest of the procedure as a continuation of the check, and so does a
+;; test that is itself a conditional, such as an `and`.  With the tests
+;; nested and the body in the innermost branch, there is none.
+(define-syntax with-psek
+  (syntax-rules ()
+    ((_ who s body ...)
+     (if (psek? s) (let () body ...) (sek-type-error who "psek" s)))))
+
+(define-syntax with-index
+  (syntax-rules ()
+    ((_ who n i body ...)
+     (let ((%n n) (%i i))
+       (if (fixnum? %i)
+           (if (fx>= %i 0)
+               (if (fx< %i %n) (let () body ...) (index-error who %n %i))
+               (index-error who %n %i))
+           (index-error who %n %i))))))
+
+(define-syntax with-split-index
+  (syntax-rules ()
+    ((_ who n i body ...)
+     (let ((%n n) (%i i))
+       (if (fixnum? %i)
+           (if (fx>= %i 0)
+               (if (fx<= %i %n) (let () body ...) (index-error who %n %i))
+               (index-error who %n %i))
+           (index-error who %n %i))))))
 
 (define (psek-ref/who who s i)
-  (check-psek who s)
-  (let ((r (psek-rep s)))
-    (check-index who (rep-length r) i)
-    (if (vector? r) (vector-ref r i) (pt-ref r i 0))))
+  (with-psek who s
+    (let ((r (psek-rep s)))
+      (with-index who (rep-length r) i
+        (if (rep-short? r) (vector-ref r i) (pt-ref r i 0))))))
 
 (define (psek-ref s i) (psek-ref/who 'psek-ref s i))
 
 (define (psek-set s i x)
-  (check-psek 'psek-set s)
-  (let ((r (psek-rep s)))
-    (check-index 'psek-set (rep-length r) i)
-    (if (vector? r)
-        (let ((v (vector-copy r)))
-          (vector-set! v i x)
-          (psek-short v))
-        (let ((t (pt-set r i x 0 no-owner)))
-          (if (eq? t r) s (psek-tree t))))))
+  (with-psek 'psek-set s
+    (let ((r (psek-rep s)))
+      (with-index 'psek-set (rep-length r) i
+        (if (rep-short? r)
+            (let ((v (vector-slice r 0 (vector-length r))))
+              (vector-set! v i x)
+              (psek-short v))
+            (let ((t (pt-set r i x 0 no-owner)))
+              (if (eq? t r) s (psek-tree t))))))))
 
 ;; --------------------------------------------------------- concat and split
 
 ;; The concatenation without the argument checks, for callers that have
 ;; made them and want an error to name the operation they export.
 (define (append-psek who s1 s2)
-  (let ((r1 (psek-rep s1))
-        (r2 (psek-rep s2)))
-    (check-append-length who (rep-length r1) (rep-length r2))
+  (let* ((r1 (psek-rep s1))
+         (r2 (psek-rep s2))
+         (n1 (rep-length r1))
+         (n2 (rep-length r2)))
     (cond
+     ((not (append-length-ok? n1 n2)) (append-length-error who n1 n2))
      ((not r1) s2)
      ((not r2) s1)
-     ((and (vector? r1) (vector? r2)
-           (<= (+ (vector-length r1) (vector-length r2)) (short-threshold)))
-      (psek-short (vector-append r1 r2)))
+     ((and (rep-short? r1) (rep-short? r2) (fx<= (fx+ n1 n2) (short-threshold)))
+      (psek-short (vector-concat r1 r2)))
      (else (psek-of-tree (pt-concat (rep->tree r1) (rep->tree r2) 0 no-owner))))))
 
 (define (psek-append s1 s2)
-  (check-psek 'psek-append s1)
-  (check-psek 'psek-append s2)
-  (append-psek 'psek-append s1 s2))
+  (with-psek 'psek-append s1
+    (with-psek 'psek-append s2
+      (append-psek 'psek-append s1 s2))))
 
 ;; Split into the first i elements and the rest.
 (define (psek-split s i)
-  (check-psek 'psek-split s)
-  (let* ((r (psek-rep s))
-         (n (rep-length r)))
-    (check-split-index 'psek-split n i)
-    (cond
-     ((= i 0) (values empty-psek s))
-     ((= i n) (values s empty-psek))
-     ((vector? r) (values (psek-short (vector-copy r 0 i)) (psek-short (vector-copy r i))))
-     (else
-      (receive (t1 t2) (pt-split r i no-owner)
-        (values (psek-of-tree t1) (psek-of-tree t2)))))))
+  (with-psek 'psek-split s
+    (let* ((r (psek-rep s))
+           (n (rep-length r)))
+      (with-split-index 'psek-split n i
+        (cond
+         ((fx= i 0) (values empty-psek s))
+         ((fx= i n) (values s empty-psek))
+         ((rep-short? r) (values (psek-short (vector-slice r 0 i)) (psek-short (vector-slice r i n))))
+         (else
+          (let ((cut (pt-split r i no-owner)))
+            (values (psek-of-tree (cut-left cut)) (psek-of-tree (cut-right cut))))))))))
 
 ;; One-sided splits, which build only the half that is wanted.
 (define (psek-take s i)
@@ -336,7 +370,7 @@
     (cond
      ((= i 0) empty-psek)
      ((= i n) s)
-     ((vector? r) (psek-short (vector-copy r 0 i)))
+     ((rep-short? r) (psek-short (vector-slice r 0 i)))
      (else (psek-of-tree (pt-take r i no-owner))))))
 
 (define (psek-drop s i)
@@ -347,7 +381,7 @@
     (cond
      ((= i 0) s)
      ((= i n) empty-psek)
-     ((vector? r) (psek-short (vector-copy r i)))
+     ((rep-short? r) (psek-short (vector-slice r i n)))
      (else (psek-of-tree (pt-drop r i no-owner))))))
 
 ;; -------------------------------------------------------------- conversions
@@ -361,7 +395,7 @@
   (let ((r (psek-rep s)))
     (cond
      ((not r) (vector))
-     ((vector? r) (vector-copy r))
+     ((rep-short? r) (vector-slice r 0 (vector-length r)))
      (else (tree->vector r)))))
 
 (define (psek-for-each s proc)
@@ -370,7 +404,7 @@
   (let ((r (psek-rep s)))
     (cond
      ((not r) (void))
-     ((vector? r) (vector-for-each proc r))
+     ((rep-short? r) (vector-for-each proc r))
      (else (pt-for-each r 0 proc)))))
 
 (define (psek-map s proc)
@@ -379,7 +413,7 @@
   (let ((r (psek-rep s)))
     (cond
      ((not r) empty-psek)
-     ((vector? r) (psek-short (vector-map proc r)))
+     ((rep-short? r) (psek-short (vector-map proc r)))
      (else
       (let ((b (make-psek-builder)))
         (pt-for-each r 0 (lambda (x) (psek-builder-add! b (proc x))))

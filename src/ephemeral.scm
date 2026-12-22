@@ -17,7 +17,7 @@
 ;; immutable.
 ;;
 
-(define-fast-record sek:esek
+(define-record-type esek-type
   (%make-esek id front ifront middle iback back version folded)
   esek?
   (id esek-id set-esek-id!)
@@ -191,8 +191,8 @@
        ((and (not (chunk-empty? f)) (chunk-owned? f id))
         (owned-pop-front! f 1))
        ((not (chunk-empty? f))
-        (receive (x f*) (chunk-pop-front f unit-measure id)
-          (unless (eq? f f*) (set-esek-front! e f*))
+        (let ((x (chunk-first f)))
+          (set-esek-front! e (chunk-drop-front f 1 id))
           x))
        ;; refill the front chunk from whatever comes next
        ((not (chunk-empty? (esek-ifront e)))
@@ -201,11 +201,11 @@
         (loop))
        ((esek-middle e)
         => (lambda (t)
-             (receive (c m) (pt-pop-front t 1 id)
+             (let ((c (pt-first-item t)))
                ;; a chunk from a middle sequence is never empty
                ;; (invariant 2) unless the structure is broken
                (when (chunk-empty? c) (inconsistent-structure))
-               (set-esek-middle! e m)
+               (set-esek-middle! e (pt-drop-front t 1 id))
                (set-esek-front! e c)
                (loop))))
        ((not (chunk-empty? (esek-iback e)))
@@ -213,8 +213,9 @@
         (set-esek-iback! e empty-chunk)
         (loop))
        ((not (chunk-empty? (esek-back e)))
-        (receive (x b*) (chunk-pop-front (esek-back e) unit-measure id)
-          (set-esek-back! e b*)
+        (let* ((b (esek-back e))
+               (x (chunk-first b)))
+          (set-esek-back! e (chunk-drop-front b 1 id))
           x))
        (else (sek-argument-error 'esek-pop-front! "sequence is empty"))))))
 
@@ -228,8 +229,8 @@
        ((and (not (chunk-empty? b)) (chunk-owned? b id))
         (owned-pop-back! b 1))
        ((not (chunk-empty? b))
-        (receive (x b*) (chunk-pop-back b unit-measure id)
-          (unless (eq? b b*) (set-esek-back! e b*))
+        (let ((x (chunk-last b)))
+          (set-esek-back! e (chunk-drop-back b 1 id))
           x))
        ((not (chunk-empty? (esek-iback e)))
         (set-esek-back! e (esek-iback e))
@@ -237,9 +238,9 @@
         (loop))
        ((esek-middle e)
         => (lambda (t)
-             (receive (c m) (pt-pop-back t 1 id)
+             (let ((c (pt-last-item t)))
                (when (chunk-empty? c) (inconsistent-structure))
-               (set-esek-middle! e m)
+               (set-esek-middle! e (pt-drop-back t 1 id))
                (set-esek-back! e c)
                (loop))))
        ((not (chunk-empty? (esek-ifront e)))
@@ -247,8 +248,9 @@
         (set-esek-ifront! e empty-chunk)
         (loop))
        ((not (chunk-empty? (esek-front e)))
-        (receive (x f*) (chunk-pop-back (esek-front e) unit-measure id)
-          (set-esek-front! e f*)
+        (let* ((f (esek-front e))
+               (x (chunk-last f)))
+          (set-esek-front! e (chunk-drop-back f 1 id))
           x))
        (else (sek-argument-error 'esek-pop-back! "sequence is empty"))))))
 
@@ -388,7 +390,7 @@
         (r (psek-rep s)))
     (cond
      ((not r) (new-esek id))
-     ((vector? r)
+     ((rep-short? r)
       (%make-esek id (chunk-of-vector r (capacity-at 0) unit-measure id)
                   empty-chunk #f empty-chunk empty-chunk 1 #f))
      (else

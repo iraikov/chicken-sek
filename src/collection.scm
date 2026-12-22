@@ -100,9 +100,9 @@
    (else (sek-type-error 'sek->collection "psek or esek" s))))
 
 ;; Printed forms, as racket-sek prints for display and write.
-(set-record-printer! 'sek:psek (lambda (s port) (show-sek s port)))
-(set-record-printer! 'sek:esek (lambda (s port) (show-sek s port)))
-(set-record-printer! 'sek:iterator
+(set-record-printer! psek-type (lambda (s port) (show-sek s port)))
+(set-record-printer! esek-type (lambda (s port) (show-sek s port)))
+(set-record-printer! sek-iterator-type
   (lambda (it port)
     (let ((c (siter-cursor it)))
       (display "#<sek-iterator:" port)

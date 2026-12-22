@@ -31,6 +31,78 @@
 
 (define (fresh-id!) (make-owner-id))
 
+;; ---------------------------------------------------------- vector storage
+
+;; Copying the vectors that hold a chunk's items.
+;;
+;; `vector-copy!` is a loop that calls the write barrier for every slot
+;; that holds a pointer, after a range check on each argument.  A chunk
+;; is copied on most persistent updates, so the library copies in C,
+;; through the foreign function interface.
+;;
+;; The write barrier records a store into an object outside the nursery
+;; that points into it, so that the next minor collection can find the
+;; target.  A store into an object that is itself in the nursery needs no
+;; record, since the collection traces it anyway.  A freshly allocated
+;; vector is in the nursery unless the allocation itself had to collect
+;; first, so the copy is one `memmove` in the usual case, and a loop
+;; through the barrier otherwise.  The runtime's own barrier makes the
+;; same test.
+
+(foreign-declare #<<EOF
+static C_word sek_blit(C_word dst, C_word at, C_word src, C_word from, C_word n)
+{
+  C_word *d = &C_block_item(dst, C_unfix(at));
+  C_word *s = &C_block_item(src, C_unfix(from));
+  C_word k = C_unfix(n), i;
+  if(k <= 0) return C_SCHEME_UNDEFINED;
+  if(C_in_stackp(dst)) memmove(d, s, (size_t)k * sizeof(C_word));
+  else if(d < s) for(i = 0; i < k; ++i) C_mutate(d + i, s[i]);
+  else for(i = k; i-- > 0; ) C_mutate(d + i, s[i]);
+  return C_SCHEME_UNDEFINED;
+}
+EOF
+)
+
+;; Copy n slots of src, starting at from, into dst at position at.  The
+;; ranges must lie within the vectors; they may overlap.  The arguments
+;; are passed to C as they are: the positions and the count must be
+;; fixnums, which the callers guarantee.
+(define-inline (blit! dst at src from n)
+  ((foreign-lambda* void ((scheme-object dst) (scheme-object at)
+                          (scheme-object src) (scheme-object from)
+                          (scheme-object n))
+     "sek_blit(dst, at, src, from, n);")
+   dst at src from n))
+
+;; The slots [start, end) of v, as a fresh vector.
+(define (vector-slice v start end)
+  (let* ((n (fx- end start))
+         (r (make-vector n #f)))
+    (blit! r 0 v start n)
+    r))
+
+;; v followed by x, and x followed by v.
+(define (vector-snoc v x)
+  (let* ((n (vector-length v))
+         (r (make-vector (fx+ n 1) x)))
+    (blit! r 0 v 0 n)
+    r))
+
+(define (vector-cons x v)
+  (let* ((n (vector-length v))
+         (r (make-vector (fx+ n 1) x)))
+    (blit! r 1 v 0 n)
+    r))
+
+(define (vector-concat a b)
+  (let* ((na (vector-length a))
+         (nb (vector-length b))
+         (r (make-vector (fx+ na nb) #f)))
+    (blit! r 0 a 0 na)
+    (blit! r na b 0 nb)
+    r))
+
 ;; ------------------------------------------------------------------- layout
 
 ;; A support: the vector of slots, and its occupied region, which starts
@@ -81,6 +153,8 @@
 (define-inline (chunk-full? c) (fx= (chunk-size c) (chunk-capacity c)))
 (define-inline (chunk-owned? c owner) (and owner (eq? (chunk-id c) owner)))
 
+;; Item i of the view, which must be in range; the slot index wraps into
+;; [0, capacity).
 (define-inline (chunk-ref c i)
   (let* ((data (chunk-data c))
          (k (vector-length data)))
@@ -141,24 +215,28 @@
 ;; it wholesale.
 (define empty-chunk (mk-chunk (make-support (make-vector 0) 0 0) 0 0 0 #f))
 
-(define (chunk-first c) (chunk-ref c 0))
-(define (chunk-last c) (chunk-ref c (fx- (chunk-size c) 1)))
+(define-inline (chunk-first c) (chunk-ref c 0))
+(define-inline (chunk-last c) (chunk-ref c (fx- (chunk-size c) 1)))
 
 ;; Copy the items of c in [start, start+len) into dst at position at: one
-;; or two vector copies, since the occupied region wraps at most once.
+;; or two vector copies, since the occupied region wraps at most once.  A
+;; range that starts past the end of the vector has wrapped already and
+;; is contiguous; so is any range of a chunk of capacity zero, which is
+;; empty.
 (define (chunk-blit! c start len dst at)
   (let* ((data (chunk-data c))
          (k (vector-length data))
-         (from (if (fx= k 0) 0 (wrap+ (fx+ (chunk-head c) start) k)))
-         (run (fxmin len (fx- k from))))
-    (vector-copy! dst at data from (fx+ from run))
-    (when (fx< run len)
-      (vector-copy! dst (fx+ at run) data 0 (fx- len run)))))
+         (from (fx+ (chunk-head c) start)))
+    (if (fx< from k)
+        (let ((run (fxmin len (fx- k from))))
+          (blit! dst at data from run)
+          (blit! dst (fx+ at run) data 0 (fx- len run)))
+        (blit! dst at data (fx- from k) len))))
 
 (define (chunk-of-vector v cap mw owner)
   (let* ((n (vector-length v))
          (data (make-vector cap none)))
-    (vector-copy! data 0 v 0 n)
+    (blit! data 0 v 0 n)
     (let ((w (if (eq? mw unit-measure)
                  n
                  (let loop ((i 0) (w 0))
@@ -178,9 +256,6 @@
 (define (chunk-of-fresh-vector v owner)
   (let ((n (vector-length v)))
     (mk-chunk (make-support v 0 n) 0 n n owner)))
-
-(define (chunk-of-list xs cap mw owner)
-  (chunk-of-vector (list->vector xs) cap mw owner))
 
 (define (chunk-singleton x w cap owner)
   (let ((data (make-vector cap none)))
@@ -308,69 +383,60 @@
     (set-chunk-weight! c (fx- (chunk-weight c) w))
     x))
 
-;; Popping from a shared chunk merely shrinks the view (section 3.3); the
-;; support is left alone, so other chunks that share it are unaffected.
-;; Both return the item removed and the new chunk.
-(define (chunk-pop-back c mw owner)
-  (let* ((n (chunk-size c))
-         (x (chunk-ref c (fx- n 1)))
-         (w (mw x)))
-    (cond
-     ((chunk-owned? c owner)
-      (let ((s (chunk-support c))
-            (k (chunk-capacity c)))
-        (when (overwrite-empty-slots?)
-          (vector-set! (chunk-data c) (wrap+ (fx+ (chunk-head c) (fx- n 1)) k) none))
-        (set-support-size! s (fx- (support-size s) 1))
-        (set-chunk-size! c (fx- n 1))
-        (set-chunk-weight! c (fx- (chunk-weight c) w))
-        (values x c)))
-     (else
-      (values x (mk-chunk (chunk-support c) (chunk-head c) (fx- n 1)
-                          (fx- (chunk-weight c) w) (chunk-id c)))))))
+;; The chunk without its last or first item, whose weight is w.  An owned
+;; chunk shrinks in place and is returned; popping from a shared chunk
+;; merely shrinks the view (section 3.3) and leaves the support alone, so
+;; other chunks that share it are unaffected.  The caller reads the item
+;; first: once an owned chunk has shrunk, its slot may be overwritten.
+;;
+;; These and the other internal operations return one value.  CHICKEN
+;; returns multiple values through the runtime, with a closure for the
+;; receiving continuation, which costs more than most of these operations
+;; themselves; two values are returned only at the public interface.
+(define (chunk-drop-back c w owner)
+  (if (chunk-owned? c owner)
+      (begin (owned-pop-back! c w) c)
+      (mk-chunk (chunk-support c) (chunk-head c) (fx- (chunk-size c) 1)
+                (fx- (chunk-weight c) w) (chunk-id c))))
 
-(define (chunk-pop-front c mw owner)
-  (let* ((x (chunk-ref c 0))
-         (w (mw x))
-         (k (chunk-capacity c)))
-    (cond
-     ((chunk-owned? c owner)
-      (let ((s (chunk-support c))
-            (h (wrap+ (fx+ (chunk-head c) 1) k)))
-        (when (overwrite-empty-slots?)
-          (vector-set! (chunk-data c) (chunk-head c) none))
-        (set-support-head! s h)
-        (set-support-size! s (fx- (support-size s) 1))
-        (set-chunk-head! c h)
-        (set-chunk-size! c (fx- (chunk-size c) 1))
-        (set-chunk-weight! c (fx- (chunk-weight c) w))
-        (values x c)))
-     (else
-      (values x (mk-chunk (chunk-support c)
-                          (wrap+ (fx+ (chunk-head c) 1) k)
-                          (fx- (chunk-size c) 1)
-                          (fx- (chunk-weight c) w)
-                          (chunk-id c)))))))
+(define (chunk-drop-front c w owner)
+  (if (chunk-owned? c owner)
+      (begin (owned-pop-front! c w) c)
+      (mk-chunk (chunk-support c)
+                (wrap+ (fx+ (chunk-head c) 1) (chunk-capacity c))
+                (fx- (chunk-size c) 1)
+                (fx- (chunk-weight c) w)
+                (chunk-id c))))
+
+;; The weight of an item of depth d.
+(define-inline (item-weight x d) (if (fx= d 0) 1 (chunk-weight x)))
 
 ;; ---------------------------------------------------------------------- set
 
-;; A private copy of a chunk's store, and the head the copy uses.  When
-;; the view covers the whole support a straight vector copy suffices.
-(define (chunk-copy-store c)
-  (if (chunk-aligned? c)
-      (values (vector-copy (chunk-data c)) (chunk-head c))
-      (let ((data (make-vector (chunk-capacity c) none)))
-        (chunk-blit! c 0 (chunk-size c) data 0)
-        (values data 0))))
+;; A private copy of a chunk's store: a fresh vector of the same capacity
+;; that holds the items of the view in the same slots, so that the copy
+;; keeps the chunk's head, and every other slot empty.
+(define (chunk-copy-view c)
+  (let* ((src (chunk-data c))
+         (k (vector-length src))
+         (head (chunk-head c))
+         (n (chunk-size c))
+         (run (fxmin n (fx- k head)))
+         (data (make-vector k none)))
+    (blit! data head src head run)
+    (when (fx< run n)
+      (blit! data 0 src 0 (fx- n run)))
+    data))
 
 ;; Make the chunk uniquely owned by owner, copying it if it is shared.
 ;; Iterators use this before writing into a chunk's vector directly.
 (define (chunk-own c owner)
   (if (chunk-owned? c owner)
       c
-      (receive (data head) (chunk-copy-store c)
-        (let ((n (chunk-size c)))
-          (mk-chunk (make-support data head n) head n (chunk-weight c) owner)))))
+      (let ((data (chunk-copy-view c))
+            (head (chunk-head c))
+            (n (chunk-size c)))
+        (mk-chunk (make-support data head n) head n (chunk-weight c) owner))))
 
 ;; Replace item i.  wold and wnew are the weights of the outgoing and
 ;; incoming items.
@@ -383,11 +449,12 @@
    ;; writing back what is already there changes nothing
    ((and (fx= wold wnew) (eq? x (chunk-ref c i))) c)
    (else
-    (receive (data head) (chunk-copy-store c)
-      (let ((n (chunk-size c)))
-        (vector-set! data (wrap+ (fx+ head i) (chunk-capacity c)) x)
-        (mk-chunk (make-support data head n) head n
-                  (fx+ (chunk-weight c) (fx- wnew wold)) owner))))))
+    (let ((data (chunk-copy-view c))
+          (head (chunk-head c))
+          (n (chunk-size c)))
+      (vector-set! data (wrap+ (fx+ head i) (chunk-capacity c)) x)
+      (mk-chunk (make-support data head n) head n
+                (fx+ (chunk-weight c) (fx- wnew wold)) owner)))))
 
 ;; ----------------------------------------------------------- get-from-chunk
 
@@ -397,6 +464,9 @@
 ;; to the item.  A *packed* chunk, all of whose items have maximal
 ;; weight, is indexed by a shift or a division; otherwise the chunk is
 ;; scanned from item q0, whose weight offset within the chunk is acc0.
+;; The two results are returned as two values.  The iterator uses this
+;; form, which can resume a scan where the last one stopped; the tree
+;; operations use let-item-at, below, which returns none.
 (define (chunk-item-at/from c i d q0 acc0)
   (define (scan)
     (let ((n (chunk-size c)))
@@ -424,11 +494,48 @@
 (define (chunk-item-at c i d)
   (chunk-item-at/from c i d 0 0))
 
+;; The same search without multiple values: binds q and j in body.  A
+;; packed chunk is indexed inline; any other chunk is scanned, and only
+;; then is a pair allocated to carry the two results.  The body is a
+;; local procedure that every case calls in tail position: a conditional
+;; whose value is bound by `let` becomes a separate continuation in
+;; CHICKEN, and the search would otherwise pay for several.
+(define-syntax let-item-at
+  (syntax-rules ()
+    ((_ (q j) (c i d) body ...)
+     (let ((%c c)
+           (%i i)
+           (%d d)
+           (%k (lambda (q j) body ...)))
+       (if (fx= %d 0)
+           (%k %i 0)
+           (let ((mw (packed-weight-or-0 %d)))
+             (if (fx= (chunk-weight %c) (fx* (chunk-size %c) mw))
+                 (let ((sh (packed-shift-or-neg %d)))
+                   (if (fx>= sh 0)
+                       (%k (fxshr %i sh) (fxand %i (fx- mw 1)))
+                       (%k (fx/ %i mw) (fxrem %i mw))))
+                 (let ((qj (chunk-scan %c %i)))
+                   (%k (car qj) (cdr qj))))))))))
+
+;; The item of c that holds element i, and the index of the element in
+;; it, as a pair, found by adding up the weights of the items.
+(define (chunk-scan c i)
+  (let ((n (chunk-size c)))
+    (let loop ((q 0) (acc 0))
+      ;; while the weights are right the item is found before q reaches
+      ;; n; a broken structure must not make this loop forever
+      (when (fx>= q n) (inconsistent-structure))
+      (let ((w (chunk-weight (chunk-ref c q))))
+        (if (fx< i (fx+ acc w))
+            (cons q (fx- i acc))
+            (loop (fx+ q 1) (fx+ acc w)))))))
+
 ;; Descend from a chunk of depth d items to the element at index i.
 (define (chunk-ref-atomic c i d)
   (if (fx= d 0)
       (chunk-ref c i)
-      (receive (q j) (chunk-item-at c i d)
+      (let-item-at (q j) (c i d)
         (chunk-ref-atomic (chunk-ref c q) j (fx- d 1)))))
 
 ;; The same descent, taking ownership of every chunk along the way down
@@ -436,7 +543,7 @@
 (define (chunk-own-atomic c i d owner)
   (if (fx= d 0)
       (chunk-own c owner)
-      (receive (q j) (chunk-item-at c i d)
+      (let-item-at (q j) (c i d)
         (let* ((inner (chunk-ref c q))
                (inner* (chunk-own-atomic inner j (fx- d 1) owner))
                (c* (chunk-own c owner)))
@@ -447,7 +554,7 @@
 (define (chunk-set-atomic c i x d owner)
   (if (fx= d 0)
       (chunk-set c i x 1 1 owner)
-      (receive (q j) (chunk-item-at c i d)
+      (let-item-at (q j) (c i d)
         (let* ((inner (chunk-ref c q))
                (inner* (chunk-set-atomic inner j x (fx- d 1) owner)))
           (if (eq? inner inner*)
