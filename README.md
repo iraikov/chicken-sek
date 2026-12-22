@@ -69,10 +69,7 @@ number of arguments its procedures receive; in safe code each of those is
 a call into the runtime, and together they are about half of the
 instructions of a push and a pop.  Every public procedure checks its own arguments instead, and the
 public module `sek` defines each one as a wrapper that CHICKEN does check
-for the number of its arguments.  A misuse is therefore an error, never a
-crash: `tests/fuzz.scm` calls every public procedure with random arguments
-of every kind, and fails on any error that the library did not raise
-itself.
+for the number of its arguments.  
 
 ## The three ideas
 
