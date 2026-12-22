@@ -843,8 +843,7 @@
 ;; most the first n elements.
 (define (generator->psek-builder who g n)
   (check-procedure who g)
-  (unless (or (not n) (natural? n))
-    (sek-type-error who "#f or exact nonnegative integer" n))
+  (when n (check-length who n))
   (let ((b (make-psek-builder)))
     (let loop ((k 0))
       (unless (and n (>= k n))
@@ -861,7 +860,7 @@
   (%psek-edit (generator->psek-builder 'generator->esek g n)))
 
 (define (check-build who n proc)
-  (unless (natural? n) (sek-type-error who "exact nonnegative integer" n))
+  (check-length who n)
   (check-procedure who proc))
 
 (define (build-psek n proc)
@@ -873,5 +872,5 @@
   (esek-build n proc))
 
 (define (make-psek n #!optional (v #f))
-  (unless (natural? n) (sek-type-error 'make-psek "exact nonnegative integer" n))
+  (check-length 'make-psek n)
   (psek-build n (lambda (_) v)))

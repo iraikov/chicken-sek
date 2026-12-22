@@ -12,7 +12,8 @@
 ;;
 
 (import scheme (chicken base) (chicken condition) (chicken format) (chicken port)
-        (only (scheme base) vector-for-each exact-integer?)
+        (only (scheme base) vector-for-each exact-integer? eof-object)
+        (only (chicken eval) module-environment)
         (only (chicken sort) sort)
         srfi-1 srfi-18 test
         (only yasos size show protocol) (prefix yasos-collections yc:)
@@ -64,6 +65,7 @@
 (include-relative "boundary.scm")
 (include-relative "errors.scm")
 (include-relative "examples.scm")
+(include-relative "fuzz.scm")
 (include-relative "threads.scm")
 
 (test-exit)

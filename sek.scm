@@ -19,6 +19,12 @@
 ;; on either flavor (returning results of the flavor they were given), and
 ;; a yasos-collections view.
 ;;
+;; The implementation is in sek-core, which is compiled without CHICKEN's
+;; checks.  This module is compiled with them: it defines each public
+;; procedure as a wrapper that CHICKEN checks for the number of its
+;; arguments (src/api.scm), and the yasos-collections view
+;; (src/collection.scm).
+;;
 ;; Copyright 2026 Ivan Raikov.
 ;;
 ;; This program is free software: you can redistribute it and/or modify
@@ -89,42 +95,16 @@
    sek-check-block-copy)
 
   (import scheme
-          (scheme base)
+          (scheme case-lambda)
+          (only (scheme base) eof-object)
           (chicken base)
-          (chicken fixnum)
-          (chicken bitwise)
-          (chicken condition)
-          (only (chicken foreign) foreign-declare foreign-lambda*)
-          (only (chicken sort) sort!)
-          (only srfi-1 fold take reverse!)
-          (only srfi-69 equal?-hash)
-          matchable
+          (only sek-core empty-psek sek-error? sek-usage-error?)
+          (prefix sek-core %)
           yasos
           (only yasos-collections collection? random-access? gen-keys gen-elts
-                for-each-key for-each-elt elt-ref elt-set! elt-take elt-drop elt-slice)
-          (chicken syntax)
-          sek-support)
+                for-each-key for-each-elt elt-ref elt-set! elt-take elt-drop elt-slice))
 
-  (import-for-syntax scheme (chicken base))
-
-  ;; Every global variable of this module is defined when the module is
-  ;; loaded, before any of its procedures can run, so a read of one need
-  ;; not check that it is bound.  Without this, each read of a setting such
-  ;; as the leaf capacity, or of a shared value such as the empty chunk,
-  ;; is a call into the runtime.  It does not affect code outside the
-  ;; module.
-  (declare (no-bound-checks))
-
-  (include "src/record.scm")
-  (include "src/config.scm")
-  (include "src/chunk.scm")
-  (include "src/ptree.scm")
-  (include "src/persistent.scm")
-  (include "src/ephemeral.scm")
-  (include "src/segment.scm")
-  (include "src/iterator.scm")
-  (include "src/generic.scm")
+  (include "src/api.scm")
   (include "src/collection.scm")
-  (include "src/check.scm")
 
   )

@@ -44,8 +44,10 @@ also need `test` and `srfi-18`.
 
 | file | paper / racket-sek | contents |
 | --- | --- | --- |
-| `sek.scm` | `main.rkt` | the module: its interface, and the includes below |
+| `sek.scm` | `main.rkt` | the public module: `src/api.scm` and `src/collection.scm` |
+| `sek-core.scm` | -- | the implementation, compiled without CHICKEN's checks: the includes below |
 | `sek-support.scm` | -- | the atomic slot claim of a persistent push, compiled without interrupts |
+| `src/api.scm` | -- | the public procedures, as wrappers that CHICKEN checks for argument count |
 | `src/record.scm` | `unchecked.rkt` | the internal records, as tagged vectors whose accessors the compiler inlines |
 | `src/config.scm` | 4.1, `config.rkt` | chunk capacities, short-sequence threshold, conditions |
 | `src/chunk.scm` | 3.3, `chunk.rkt` | transient chunks: circular support + view + ownership id |
@@ -55,9 +57,22 @@ also need `test` and `srfi-18`.
 | `src/segment.scm` | `segment.rkt` | runs of contiguous storage, used internally |
 | `src/iterator.scm` | 5.4, `iterator.rkt` | first-class cursors, with invalidation checking |
 | `src/generic.scm` | `generic.rkt` | the derived operations, on either flavor |
-| `src/collection.scm` | — | the yasos-collections view, and printing |
+| `src/print.scm` | -- | the printed form of sequences and iterators |
+| `src/collection.scm` | -- | the yasos-collections view, in the public module |
 | `src/check.scm` | Appendix A, `check.rkt` | the runtime validator |
 | `tests/` | 4.2 | randomized differential tests, unit and error tests, a benchmark |
+| `examples/` | -- | queues built on sequences, compared with the `queues` egg |
+
+The implementation, `sek-core`, is compiled with `(declare (unsafe))`, so
+CHICKEN does not check its vector accesses, its record accesses or the
+number of arguments its procedures receive; in safe code each of those is
+a call into the runtime, and together they are about half of the
+instructions of a push and a pop.  Every public procedure checks its own arguments instead, and the
+public module `sek` defines each one as a wrapper that CHICKEN does check
+for the number of its arguments.  A misuse is therefore an error, never a
+crash: `tests/fuzz.scm` calls every public procedure with random arguments
+of every kind, and fails on any error that the library did not raise
+itself.
 
 ## The three ideas
 
@@ -197,6 +212,59 @@ and `N` a bound on the length an ephemeral sequence reaches.
 | `edit` | O(1), O(K) at length <= T | — |
 | `snapshot` | - | O(K log_K n) |
 
+## Example: queues
+
+`examples/sek-queue.scm` builds two queues on sequences, each a few lines
+of aliases:
+
+```scheme
+;; a mutable queue is an ephemeral sequence
+(define (make-squeue) (make-esek))
+(define (squeue-add! q x) (esek-push-back! q x))     ; at the back
+(define (squeue-remove! q) (esek-pop-front! q))      ; from the front
+(define (squeue-append! q other) (esek-append! q other))
+(define (squeue-snapshot q) (esek-snapshot q))       ; an immutable copy
+
+;; a persistent queue is a persistent sequence
+(define (fqueue-add q x) (psek-push-back q x))       ; a new queue
+(define (fqueue-remove q) (psek-pop-front q))        ; the front and the rest
+```
+
+The mutable queue has the interface of the `queues` egg (`make-squeue`,
+`squeue-add!`, `squeue-remove!`, `squeue-first`, `squeue-last`,
+`squeue-length`, `squeue-push-back!`, ...), plus indexing, removal from the
+back, joining and taking the front part in O(log n), and snapshots.  The
+persistent queue returns a new queue from every operation, as a functional
+queue in Standard ML or OCaml does, and every old version stays valid.
+
+`examples/queue-demo.scm` runs the same breadth-first search with both
+libraries and times them, with queues of a million elements, in
+nanoseconds per operation, the lower of two runs:
+
+```
+chicken-install queues
+csc -O3 examples/queue-demo.scm -o queue-demo && ./queue-demo [n]
+```
+
+| | `queues` egg | sequence queue |
+| --- | ---: | ---: |
+| add n, then remove n | 36 | 43 |
+| add and remove, at length 1000 | 33 | 45 |
+| length | 15 | 30 |
+| to a list, per element | 77 | 51 |
+| element in the middle | 43,000,000 | 80 |
+| join two queues of 500,000 | 39,000,000 | 2,100 |
+| add one, then an immutable copy | 78,000,000 | 163 |
+
+The `queues` egg is a linked list with a pointer to its last pair, and it
+is a little faster, by about a fifth, at what a first-in, first-out queue
+does most: adding at the back and removing from the front.  Anything else costs it a
+walk of the whole queue: it has no indexing, joining moves the elements
+one at a time, and an immutable copy copies every element.  A sequence
+queue does those in O(log n), so it is the better choice when a program
+also reads inside the queue, joins or splits queues, keeps old states for
+backtracking or undo, or hands copies of a queue to other threads.
+
 ## Testing
 
 As in Section 4.2 of the paper, the randomized tests build long
@@ -210,7 +278,8 @@ and merge are reached.  The suite also checks every operation against
 the corresponding list operation, every error path (each operation
 must name itself when given a bad argument), sequences doubled by
 sharing up to the longest length allowed, lengths at the edges of each
-representation, and threads sharing persistent sequences.
+representation, threads sharing persistent sequences, the queue example,
+and random calls to every public procedure with arguments of every kind.
 
 ## Benchmarks
 
@@ -224,21 +293,21 @@ The random indices are spread over the whole sequence:
 
 | | esek | psek | list | vector |
 | --- | ---: | ---: | ---: | ---: |
-| push and pop at the back | 146 | 190 | -- | -- |
-| push and pop at the front | 121 | 172 | 21 | -- |
-| queue: push back, pop front | 125 | -- | -- | -- |
-| traversal by fold, per element | 34 | 23 | 4 | 8 |
-| `ref` at a random index | 398 | 368 | -- | 25 |
-| `set` at a random index | 633 | 4300 | -- | -- |
-| construction, per element | 141 | 39 | -- | -- |
-| `sek-map`, per element | -- | 68 | -- | -- |
-| append two halves | -- | 3800 | -- | -- |
-| split at a random index | -- | 1500 | -- | -- |
-| one change, then a snapshot | 680 | -- | -- | -- |
+| push and pop at the back | 42 | 81 | -- | -- |
+| push and pop at the front | 47 | 85 | 12 | -- |
+| queue: push back, pop front | 45 | -- | -- | -- |
+| traversal by fold, per element | 31 | 11 | 3 | 5 |
+| `ref` at a random index | 157 | 149 | -- | 10 |
+| `set` at a random index | 264 | 2500 | -- | -- |
+| construction, per element | 35 | 25 | -- | -- |
+| `sek-map`, per element | -- | 29 | -- | -- |
+| append two halves | -- | 1600 | -- | -- |
+| split at a random index | -- | 530 | -- | -- |
+| one change, then a snapshot | 325 | -- | -- | -- |
 
 A random `ref` or `set` mostly waits on memory: each level of the tree
 is a cache miss, which is why a random read of a plain vector of this
-size costs 25 ns against 8 ns per element in order.
+size costs 10 ns against 5 ns per element in order.
 
 ### Heap size
 
@@ -253,22 +322,23 @@ major collection) or `-:hiSIZE` (the initial heap size), placed before
 the program's own arguments:
 
 ```
-./program -:hf64M args...
+./program -:hi1G args...
 ```
 
 For 200,000 persistent sets on a million-element sequence:
 
 | | default | `-:hf16M` | `-:hf64M` | `-:hi1G` |
 | --- | ---: | ---: | ---: | ---: |
-| a program holding only the sequence | 4800 to 10700 | 3500 to 4400 | 3500 to 3800 | 2900 |
-| this script, holding 45 MB of other data | 4300 to 4800 | 5200 | 3300 to 3900 | 3500 |
+| a program holding only the sequence | 3900 to 4200 | 1880 | 1900 to 1940 | 1600 |
+| this script, holding 45 MB of other data | 2400 to 2440 | 2690 to 2770 | 2260 to 2480 | 1830 to 1845 |
 
-These figures vary by up to a factor of two from run to run, with the
-state of the heap when the loop starts; a range gives the lowest and the
-highest of two runs.
+A range gives the lowest and the highest of two runs; the figures can vary
+more than that from run to run, with the state of the heap when the loop
+starts.  More free space helps most when the data the program holds is
+small next to it, and a large initial heap helps in either case.
 
 The same option speeds up an ephemeral sequence that grows large: 10^6
-pushes and pops take 120 ns each with `-:hf16M`, against 150 ns by default.
+pushes and pops take 44 ns each with `-:hf16M`, against 58 ns by default.
 The operations that do not keep what they allocate, such as `ref`, split
 and append, are not affected.
 
@@ -285,24 +355,25 @@ more than 15 percent; nanoseconds per operation:
 
 | | OCaml | Racket | CHICKEN | CHICKEN, `-:hf16M` |
 | --- | ---: | ---: | ---: | ---: |
-| psek `ref` at a random index | 197 to 241 | 165 to 193 | 286 | 281 |
-| psek `set` at a random index | 2059 | 1605 to 2105 | 3455 to 4145 | 2430 |
-| psek append two halves | 899 | 1200 | 2800 | 3050 |
-| psek split at a random index | 488 to 601 | 230 | 1050 to 1315 | 1215 |
-| psek push and pop | 38 | 25 | 148 | 150 |
-| esek `set` at a random index | 261 to 324 | 136 to 177 | 558 | 563 |
-| esek push and pop | 16 | 12 | 121 | 96 |
-| edit, 1000 sets, snapshot, per set | 1091 to 1329 | 805 | 1385 | 1400 |
+| psek `ref` at a random index | 126 | 88 to 111 | 124 | 117 to 173 |
+| psek `set` at a random index | 1621 | 1285 to 1690 | 4160 | 1885 |
+| psek append two halves | 700 | 1000 | 1900 | 1600 |
+| psek split at a random index | 381 | 180 | 535 | 525 |
+| psek push and pop | 30 | 22 | 86 | 82 |
+| esek `set` at a random index | 184 | 115 to 146 | 286 to 345 | 230 |
+| esek push and pop | 13 | 10 | 60 | 45 |
+| edit, 1000 sets, snapshot, per set | 928 | 560 | 1050 | 1110 |
 
 All three allocate about the same for a persistent `set`: 248 words in
 Racket and 333 in OCaml, by their own counters, and by the sizes of its
-objects about as much in this library.  With room in the heap, CHICKEN's
-`set` is in the same range as the others.  The gap is widest on the
-operations that do little work and allocate little, push and pop above
-all, where the cost is the procedure calls of compiled CHICKEN code and
-its checked vector access.  Compiled with unchecked slot access instead,
-this library took 214 ns for a random `ref`, 730 for a split, and 88 and
-62 for a persistent and an ephemeral push and pop.
+objects about as much in this library.  A random `ref` costs the same in
+all three, and with room in the heap CHICKEN's `set` is close to the
+others.  The gap is widest on the operations that do little work and
+allocate little, push and pop above all, where the cost is the procedure
+calls of compiled CHICKEN code.  Compiled with CHICKEN's checks, this
+library executed 1.5 to 2 times as many instructions per operation: 1688
+against 898 for a random `ref`, and 1124 against 539 for an ephemeral push
+and pop.
 
 ## Deviations from racket-sek
 

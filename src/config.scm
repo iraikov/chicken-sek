@@ -188,3 +188,11 @@
   (unless (append-length-ok? n1 n2) (append-length-error who n1 n2)))
 
 (define (natural? n) (and (exact-integer? n) (>= n 0)))
+
+;; A length a caller asks for: an exact nonnegative integer no greater than
+;; the longest sequence the library builds.  Longer ones are refused before
+;; anything is built, rather than when the memory runs out.
+(define (check-length who n)
+  (unless (natural? n) (sek-type-error who "exact nonnegative integer" n))
+  (unless (<= n max-length)
+    (sek-bounds-error who "length exceeds the longest sequence allowed" n max-length)))

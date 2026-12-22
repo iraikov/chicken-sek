@@ -50,7 +50,7 @@
                       (lvl-back t) 1 #f)))))
 
 (define (make-esek #!optional (n 0) (v #f))
-  (unless (natural? n) (sek-type-error 'make-esek "exact nonnegative integer" n))
+  (check-length 'make-esek n)
   (esek-build n (lambda (_) v)))
 
 (define (esek . xs) (list->esek xs))
